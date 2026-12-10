@@ -60,11 +60,17 @@ jobs:
           - os: omnios
             goos: illumos
             release: r151060-build  # comes with gcc
+            # GNU tar is needed to extract the Go tarball (see TEST_SCRIPT).
+            # pkg exits 4 when there is nothing to do (already installed).
+            prepare: |
+              pkg install archiver/gnu-tar || [ $? -eq 4 ]
     env:
       TEST_SCRIPT: |
         set -e
         mkdir -p "$HOME/goroot"
-        gzip -dc go.tar.gz | (cd "$HOME/goroot" && tar -xf -)
+        # illumos /usr/bin/tar rejects the PAX headers in Go's tarball; prefer GNU tar.
+        TAR=tar; command -v gtar >/dev/null 2>&1 && TAR=gtar
+        gzip -dc go.tar.gz | (cd "$HOME/goroot" && $TAR -xf -)
         rm go.tar.gz
         export PATH="$HOME/goroot/go/bin:$PATH" CGO_ENABLED=1
         go version
