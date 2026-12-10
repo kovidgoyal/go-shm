@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -46,8 +47,13 @@ func shm_unlink(name string) (err error) {
 	return
 }
 
+// ShmUnlink removes the shared memory object name. name is validated with
+// ValidateName() so it can come from an untrusted source.
 func ShmUnlink(name string) error {
-	return shm_unlink(PosixName(name))
+	if err := ValidateName(name); err != nil {
+		return err
+	}
+	return shm_unlink(canonical_name(runtime.GOOS, name))
 }
 
 func shm_open(name string, flags, perm int) (ans *os.File, err error) {
@@ -58,7 +64,7 @@ func shm_open(name string, flags, perm int) (ans *os.File, err error) {
 		fd, _, errno = unix.Syscall(unix.SYS_SHM_OPEN, uintptr(unsafe.Pointer(bname)), uintptr(flags), uintptr(perm))
 		if errno != unix.EINTR {
 			if errno != 0 {
-				err = fmt.Errorf("shm_open() failed with error: %w", errno)
+				err = &os.PathError{Op: "shm_open", Path: name, Err: errno}
 			}
 			break
 		}
@@ -74,20 +80,23 @@ type syscall_based_mmap struct {
 	pos      int64
 	region   []byte
 	unlinked bool
+	closed   bool
 }
 
-func syscall_mmap(f *os.File, size uint64, access AccessFlags, truncate bool) (MMap, error) {
-	if truncate {
-		err := truncate_or_unlink(f, size, shm_unlink)
-		if err != nil {
-			return nil, fmt.Errorf("truncate failed with error: %w", err)
-		}
-	}
-	region, err := mmap(int(size), access, int(f.Fd()), 0)
-	if err != nil {
+// syscall_mmap maps f, taking ownership of it. f is closed on error, but the
+// object is never unlinked.
+func syscall_mmap(f *os.File, size uint64, access AccessFlags) (MMap, error) {
+	if size > uint64(^uint(0)>>1) {
 		_ = f.Close()
-		_ = shm_unlink(f.Name())
-		return nil, fmt.Errorf("mmap failed with error: %w", err)
+		return nil, fmt.Errorf("size %d of shared memory object %s is too large", size, f.Name())
+	}
+	region := []byte{}
+	if size > 0 {
+		var err error
+		if region, err = mmap(int(size), access, int(f.Fd()), 0); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("mmap failed with error: %w", err)
+		}
 	}
 	return &syscall_based_mmap{f: f, region: region}, nil
 }
@@ -100,17 +109,25 @@ func (self *syscall_based_mmap) Stat() (fs.FileInfo, error) {
 }
 
 func (self *syscall_based_mmap) Flush() error {
+	if len(self.region) == 0 {
+		return nil
+	}
 	return unix.Msync(self.region, unix.MS_SYNC)
 }
+
+func (self *syscall_based_mmap) file() *os.File { return self.f }
 
 func (self *syscall_based_mmap) Slice() []byte {
 	return self.region
 }
 
 func (self *syscall_based_mmap) Close() (err error) {
-	if self.region != nil {
+	if !self.closed {
+		self.closed = true
 		self.f.Close()
-		munmap(self.region)
+		if len(self.region) > 0 {
+			err = munmap(self.region)
+		}
 		self.region = nil
 	}
 	return
@@ -173,21 +190,66 @@ func create_temp(pattern string, size uint64) (ans MMap, err error) {
 	if err != nil {
 		return nil, err
 	}
-	return syscall_mmap(f, size, WRITE, true)
+	// Only here, for an object that was just created, is anything removed on
+	// failure.
+	if err = truncate_or_unlink(f, size, shm_unlink); err != nil {
+		return nil, fmt.Errorf("truncate failed with error: %w", err)
+	}
+	if ans, err = syscall_mmap(f, size, WRITE); err != nil {
+		_ = shm_unlink(f.Name())
+	}
+	return
 }
 
-func Open(name string, size uint64) (MMap, error) {
-	ans, err := shm_open(PosixName(name), os.O_RDONLY, 0)
+func open_shm(name string) (*os.File, int64, error) {
+	if err := ValidateName(name); err != nil {
+		return nil, 0, err
+	}
+	f, err := shm_open(canonical_name(runtime.GOOS, name), os.O_RDONLY, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	var st unix.Stat_t
+	if err = unix.Fstat(int(f.Fd()), &st); err != nil {
+		f.Close()
+		return nil, 0, fmt.Errorf("Failed to stat SHM object with error: %w", err)
+	}
+	// FreeBSD reports S_IFREG for shared memory objects, macOS does not
+	if runtime.GOOS == "freebsd" && uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG {
+		f.Close()
+		return nil, 0, &os.PathError{Op: "shm_open", Path: name, Err: ErrNotRegularFile}
+	}
+	return f, st.Size, nil
+}
+
+func open_reader(name string) (stat_reader, error) {
+	f, size, err := open_shm(name)
 	if err != nil {
 		return nil, err
 	}
-	if size == 0 {
-		s, err := ans.Stat()
-		if err != nil {
-			ans.Close()
-			return nil, fmt.Errorf("Failed to stat SHM file with error: %w", err)
-		}
-		size = uint64(s.Size())
+	if runtime.GOOS == "darwin" {
+		// shm file descriptors on macOS do not support read()/pread()
+		return new_mmap_reader(f, size)
 	}
-	return syscall_mmap(ans, size, READ, false)
+	return &file_reader{f: f, size: size}, nil
+}
+
+// Open opens the existing shared memory object name read-only and maps size
+// bytes of it into memory, or all of it if size is zero. A zero size object is
+// returned with an empty Slice(). name is validated with ValidateName().
+// Open never deletes anything.
+//
+// The mapping is shared with the owner of the object, if the owner truncates
+// it, accessing Slice() causes a SIGBUS. Use OpenReader() to read objects
+// from untrusted sources.
+func Open(name string, size uint64) (MMap, error) {
+	f, actual, err := open_shm(name)
+	if err != nil {
+		return nil, err
+	}
+	if size, err = check_open_size(size, actual); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return syscall_mmap(f, size, READ)
 }

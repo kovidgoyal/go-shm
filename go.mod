@@ -1,4 +1,4 @@
-module github.com/kovidgoyal/go-shm/v2
+module github.com/kovidgoyal/go-shm/v3
 
 go 1.24.0
 

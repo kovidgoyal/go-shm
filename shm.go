@@ -22,6 +22,10 @@ type ErrNotSupported struct {
 	err error
 }
 
+func (self *ErrNotSupported) Unwrap() []error {
+	return []error{self.err, errors.ErrUnsupported}
+}
+
 func (self *ErrNotSupported) Error() string {
 	return fmt.Sprintf("POSIX shared memory not supported on this platform: with underlying error: %v", self.err)
 }
@@ -56,8 +60,12 @@ type MMap interface {
 	Close() error
 	Unlink() error
 	Slice() []byte
-	// Name is the POSIX name of the shared memory object, it always starts
-	// with a single slash and contains no other slashes.
+	// Name is the POSIX name of the shared memory object. For objects
+	// created by CreateTemp() it always starts with a single slash and
+	// contains no other slashes. For objects opened with Open() it is
+	// PosixName() of the name passed to Open(), except on macOS and OpenBSD,
+	// where names are not normalized, so it is the name exactly as passed, and
+	// FreeBSD, where only a missing leading slash is added. See README.md.
 	Name() string
 	IsFileSystemBacked() bool
 	FileSystemName() string
@@ -98,11 +106,19 @@ func munmap(s []byte) error {
 	return unix.Munmap(s)
 }
 
+// CreateTemp creates a new shared memory object of the specified size with a
+// random name derived from pattern, see os.CreateTemp(), and maps it into
+// memory read-write. If the object cannot be sized or mapped it is removed.
 func CreateTemp(pattern string, size uint64) (MMap, error) {
 	return create_temp(pattern, size)
 }
 
 func truncate_or_unlink(ans *os.File, size uint64, unlink func(string) error) (err error) {
+	if size == 0 {
+		// Newly created objects are already empty, and fallocate() fails
+		// for a zero length
+		return nil
+	}
 	fd := int(ans.Fd())
 	sz := int64(size)
 	if err = Fallocate_simple(fd, sz); err != nil {
@@ -149,34 +165,19 @@ func ReadWithSize(self MMap, at int) ([]byte, error) {
 	return s[:size], nil
 }
 
-func ReadWithSizeAndUnlink(name string, file_callback ...func(fs.FileInfo) error) ([]byte, error) {
-	mmap, err := Open(name, 0)
-	if err != nil {
-		return nil, err
+// check_open_size returns the size to map for an object of actual size when
+// size was requested, zero meaning all of it.
+func check_open_size(size uint64, actual int64) (uint64, error) {
+	if actual < 0 {
+		actual = 0
 	}
-	if len(file_callback) > 0 {
-		s, err := mmap.Stat()
-		if err != nil {
-			return nil, fmt.Errorf("Failed to stat SHM file with error: %w", err)
-		}
-		for _, f := range file_callback {
-			err = f(s)
-			if err != nil {
-				return nil, err
-			}
-		}
+	if size == 0 {
+		return uint64(actual), nil
 	}
-	defer func() {
-		mmap.Close()
-		_ = mmap.Unlink()
-	}()
-	slice, err := ReadWithSize(mmap, 0)
-	if err != nil {
-		return nil, err
+	if size > uint64(actual) {
+		return 0, fmt.Errorf("%w: %d bytes requested but the shared memory object has only %d", ErrRegionTooSmall, size, actual)
 	}
-	ans := make([]byte, len(slice))
-	copy(ans, slice)
-	return ans, nil
+	return size, nil
 }
 
 func Read(self MMap, b []byte) (n int, err error) {
