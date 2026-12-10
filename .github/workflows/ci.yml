@@ -30,3 +30,96 @@ jobs:
 
     - name: Test
       run: go test -v -race -cover ./...
+
+  # The BSDs and illumos run in VMs. Go is downloaded on the host and synced
+  # into the VM, as the Go in the package repositories of some of them is too
+  # old. CGO_ENABLED=1 makes sure the libc interoperability tests run.
+  vm:
+    name: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: freebsd
+            goos: freebsd
+            flags: -race
+          - os: openbsd
+            goos: openbsd
+          - os: netbsd
+            goos: netbsd
+            # libc shm_open() needs /var/shm to be a tmpfs with mode 01777
+            prepare: |
+              if ! mount | grep -q ' on /var/shm type tmpfs'; then
+                mkdir -p /var/shm
+                mount_tmpfs -m 1777 tmpfs /var/shm
+              fi
+              chmod 1777 /var/shm
+          - os: dragonflybsd
+            goos: dragonfly
+          - os: omnios
+            goos: illumos
+            release: r151060-build  # comes with gcc
+    env:
+      TEST_SCRIPT: |
+        set -e
+        mkdir -p "$HOME/goroot"
+        gzip -dc go.tar.gz | (cd "$HOME/goroot" && tar -xf -)
+        rm go.tar.gz
+        export PATH="$HOME/goroot/go/bin:$PATH" CGO_ENABLED=1
+        go version
+        go test -v -cover $TEST_FLAGS ./...
+      TEST_FLAGS: ${{ matrix.flags }}
+    steps:
+    - uses: actions/checkout@v5
+
+    - name: Download Go
+      run: |
+        v=$(curl -sSfL 'https://go.dev/VERSION?m=text' | head -n1)
+        curl -sSfL -o go.tar.gz "https://go.dev/dl/$v.${{ matrix.goos }}-amd64.tar.gz"
+
+    - name: Test on FreeBSD
+      if: matrix.os == 'freebsd'
+      uses: vmactions/freebsd-vm@v1
+      with:
+        envs: TEST_FLAGS
+        copyback: false
+        prepare: ${{ matrix.prepare }}
+        run: ${{ env.TEST_SCRIPT }}
+
+    - name: Test on OpenBSD
+      if: matrix.os == 'openbsd'
+      uses: vmactions/openbsd-vm@v1
+      with:
+        envs: TEST_FLAGS
+        copyback: false
+        prepare: ${{ matrix.prepare }}
+        run: ${{ env.TEST_SCRIPT }}
+
+    - name: Test on NetBSD
+      if: matrix.os == 'netbsd'
+      uses: vmactions/netbsd-vm@v1
+      with:
+        envs: TEST_FLAGS
+        copyback: false
+        prepare: ${{ matrix.prepare }}
+        run: ${{ env.TEST_SCRIPT }}
+
+    - name: Test on DragonFly BSD
+      if: matrix.os == 'dragonflybsd'
+      uses: vmactions/dragonflybsd-vm@v1
+      with:
+        envs: TEST_FLAGS
+        copyback: false
+        prepare: ${{ matrix.prepare }}
+        run: ${{ env.TEST_SCRIPT }}
+
+    - name: Test on illumos (OmniOS)
+      if: matrix.os == 'omnios'
+      uses: vmactions/omnios-vm@v1
+      with:
+        envs: TEST_FLAGS
+        copyback: false
+        release: ${{ matrix.release }}
+        prepare: ${{ matrix.prepare }}
+        run: ${{ env.TEST_SCRIPT }}
